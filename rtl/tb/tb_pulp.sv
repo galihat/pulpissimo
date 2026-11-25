@@ -41,6 +41,7 @@ module tb_pulp;
    parameter  USE_S25FS256S_MODEL = 0;
    parameter  USE_24FC1025_MODEL  = 0;
    parameter  USE_I2S_MODEL       = 0;
+   parameter  USE_I2S_ADC_MODEL   = 1;   // model ADC ala UJI_MCLK_I2S -> pad_i2s0_sdi (SD0)
 
    // period of the external reference clock (32.769kHz)
    parameter  REF_CLK_PERIOD = 30517ns;
@@ -514,6 +515,196 @@ module tb_pulp;
 
    end
 
+   // ------------------------------------------------------------------
+   // Model ADC (CS5343/INMP441, mode slave), mengikuti tb_i2s_echo_top.sv
+   // di UJI_MCLK_I2S. SCK/WS berasal dari PULP (pad_i2s0_sck/ws), data
+   // dikirim ke pad_i2s0_sdi (SD0):
+   //   24 bit rata kiri dalam slot 32 bit, bergantian
+   //     WS=0 (kiri)  -> 24'h000123
+   //     WS=1 (kanan) -> 24'h000ABC
+   //   MSB keluar 1 SCK setelah WS berubah, data diubah di falling edge SCK.
+   // ------------------------------------------------------------------
+   if (USE_I2S_ADC_MODEL) begin : g_i2s_adc_model
+      localparam int          SLOT   = 32;
+      localparam logic [23:0] DATA_L = 24'h000123;
+      localparam logic [23:0] DATA_R = 24'h000ABC;
+
+      logic [SLOT-1:0] src_sr = '0;
+      logic            ws_p   = 1'b0;
+      logic            ws_pp  = 1'b0;
+      logic            adc_sd = 1'b0;
+
+      always @(posedge w_i2s0_sck) begin
+         ws_pp <= ws_p;
+         ws_p  <= w_i2s0_ws;
+      end
+
+      always @(negedge w_i2s0_sck) begin
+         if (ws_p !== ws_pp)                      // WS berubah 1 SCK lalu -> word baru
+            src_sr = (ws_p == 1'b0) ? {DATA_L, 8'h00} : {DATA_R, 8'h00};
+         else
+            src_sr = {src_sr[SLOT-2:0], 1'b0};
+         adc_sd <= src_sr[SLOT-1];
+      end
+
+      assign w_i2s0_sdi = adc_sd;
+   end
+
+   // ------------------------------------------------------------------
+   // Monitor + checker MCLK (Langkah 1)
+   // MCLK keluar lewat pad_i2s1_sdi (lihat pad_control.sv), sumbernya
+   // periph_clk_i uDMA I2S = clock yang sama dengan divider SCK/WS.
+   // Yang diperiksa:
+   //   (a) MCLK per periode SCK konstan       (= 2*(clk_div+1), mis. 8)
+   //   (b) MCLK per periode WS  = MCLK_PER_WS_EXP (default 512 -> CS5343)
+   //   (c) setiap transisi SCK jatuh di edge naik MCLK (bukti sefase)
+   // Ringkasan dicetak di akhir simulasi (sebelum $stop) oleh
+   // i2s_mclk_report(); kalau ada error, exit_status dijadikan FAIL.
+   // ------------------------------------------------------------------
+   localparam bit USE_I2S_MCLK_CHECK = 1;
+   localparam int MCLK_PER_WS_EXP    = 512; // 0 = rasio MCLK/WS tidak dicek ketat
+   localparam int MCLK_SKIP_FRAMES   = 2;   // frame WS awal yang diabaikan (start-up)
+   localparam int MCLK_MAX_ERR_PRINT = 10;  // batas pesan error yang dicetak
+
+   wire       w_i2s_mclk = w_i2s1_sdi;
+
+   longint    mclk_cnt          = 0;   // jumlah edge naik MCLK
+   realtime   mclk_t_pos        = 0;   // waktu edge naik MCLK terakhir
+   realtime   mclk_period       = 0;   // periode MCLK terakhir
+
+   realtime   sck_t_rise        = 0;
+   realtime   sck_period_nom    = 0;
+   longint    sck_mclk_at_rise  = 0;
+   bit        sck_sync          = 0;   // 1 = SCK berjalan kontinu
+   int        mclk_per_sck_ref  = -1;  // referensi MCLK/SCK
+   int        sck_cnt_in_ws     = 0;
+
+   longint    ws_mclk_at_rise   = -1;
+   int        ws_frames         = 0;
+   int        mclk_per_ws_last  = -1;
+   int        sck_per_ws_last   = -1;
+
+   int        mclk_n_sck_chk    = 0, mclk_err_sck   = 0;
+   int        mclk_n_ws_chk     = 0, mclk_err_ws    = 0;
+   int        mclk_n_phase_chk  = 0, mclk_err_phase = 0;
+
+   function automatic bit mclk_print_err(int n_err);
+      return (n_err <= MCLK_MAX_ERR_PRINT);
+   endfunction
+
+   // (0) hitung MCLK
+   always @(posedge w_i2s_mclk) begin
+      if (USE_I2S_MCLK_CHECK) begin
+         if (mclk_t_pos > 0) mclk_period = $realtime - mclk_t_pos;
+         mclk_t_pos = $realtime;
+         mclk_cnt++;
+      end
+   end
+
+   // (a) MCLK per periode SCK
+   always @(posedge w_i2s0_sck) begin
+      if (USE_I2S_MCLK_CHECK) begin
+         automatic realtime t  = $realtime;
+         automatic int      n  = int'(mclk_cnt - sck_mclk_at_rise);
+         if (sck_t_rise > 0) begin
+            automatic realtime dt = t - sck_t_rise;
+            if (sck_period_nom > 0 && dt > 4*sck_period_nom) begin
+               // SCK sempat berhenti (i2s_stop / rekonfigurasi) -> sinkron ulang
+               sck_sync         = 0;
+               mclk_per_sck_ref = -1;
+               ws_mclk_at_rise  = -1;
+               ws_frames        = 0;
+            end else begin
+               if (sck_sync && ws_frames >= MCLK_SKIP_FRAMES) begin
+                  mclk_n_sck_chk++;
+                  if (mclk_per_sck_ref < 0)
+                     mclk_per_sck_ref = n;
+                  else if (n != mclk_per_sck_ref) begin
+                     mclk_err_sck++;
+                     if (mclk_print_err(mclk_err_sck))
+                        $error("[MCLK] %t - MCLK/SCK = %0d, seharusnya %0d", t, n, mclk_per_sck_ref);
+                  end
+               end
+               sck_sync = 1;
+            end
+            sck_period_nom = dt;
+         end
+         sck_t_rise       = t;
+         sck_mclk_at_rise = mclk_cnt;
+         sck_cnt_in_ws++;
+      end
+   end
+
+   // (b) MCLK per periode WS (frame L+R)
+   always @(posedge w_i2s0_ws) begin
+      if (USE_I2S_MCLK_CHECK) begin
+         if (ws_mclk_at_rise >= 0 && sck_sync) begin
+            automatic int n = int'(mclk_cnt - ws_mclk_at_rise);
+            ws_frames++;
+            if (ws_frames > MCLK_SKIP_FRAMES) begin
+               mclk_n_ws_chk++;
+               mclk_per_ws_last = n;
+               sck_per_ws_last  = sck_cnt_in_ws;
+               if (mclk_n_ws_chk == 1)
+                  $display("[MCLK] %t - frame pertama: MCLK=%0.4f MHz, MCLK/SCK=%0d, SCK/WS=%0d, MCLK/WS=%0d, Fs=%0.1f Hz",
+                           $realtime, 1.0e3/(mclk_period/1ns), mclk_per_sck_ref, sck_cnt_in_ws, n,
+                           1.0e9/((mclk_period/1ns)*n));
+               if (MCLK_PER_WS_EXP != 0 && n != MCLK_PER_WS_EXP) begin
+                  mclk_err_ws++;
+                  if (mclk_print_err(mclk_err_ws))
+                     $error("[MCLK] %t - MCLK/WS = %0d, seharusnya %0d", $realtime, n, MCLK_PER_WS_EXP);
+               end
+            end
+         end
+         ws_mclk_at_rise = mclk_cnt;
+         sck_cnt_in_ws   = 0;
+      end
+   end
+
+   // (c) setiap transisi SCK harus jatuh di edge naik MCLK
+   always @(w_i2s0_sck) begin
+      if (USE_I2S_MCLK_CHECK && sck_sync && mclk_period > 0 &&
+          ws_frames >= MCLK_SKIP_FRAMES && (w_i2s0_sck === 1'b0 || w_i2s0_sck === 1'b1)) begin
+         automatic realtime d  = $realtime - mclk_t_pos;
+         if (d <= 1.5*mclk_period) begin           // MCLK masih berjalan
+            // jarak ke edge naik MCLK terdekat (toleransi 1/4 periode)
+            automatic realtime ph = d - mclk_period*$floor(d/mclk_period + 0.5);
+            mclk_n_phase_chk++;
+            if (ph > mclk_period/4 || ph < -mclk_period/4) begin
+               mclk_err_phase++;
+               if (mclk_print_err(mclk_err_phase))
+                  $error("[MCLK] %t - SCK berubah %0.3f ns dari edge naik MCLK (tidak sefase)",
+                         $realtime, ph/1ns);
+            end
+         end
+      end
+   end
+
+   function automatic void i2s_mclk_report();
+      if (!USE_I2S_MCLK_CHECK) return;
+      $display("[MCLK] ================ Ringkasan checker MCLK ================");
+      if (mclk_cnt == 0) begin
+         $display("[MCLK] PERINGATAN: tidak ada aktivitas MCLK di pad_i2s1_sdi");
+         return;
+      end
+      $display("[MCLK] edge MCLK total     : %0d", mclk_cnt);
+      $display("[MCLK] periode MCLK akhir  : %0.3f ns (%0.4f MHz)", mclk_period/1ns, 1.0e3/(mclk_period/1ns));
+      $display("[MCLK] MCLK/SCK            : %0d   (cek %0d periode, error %0d)", mclk_per_sck_ref, mclk_n_sck_chk, mclk_err_sck);
+      $display("[MCLK] SCK/WS              : %0d", sck_per_ws_last);
+      $display("[MCLK] MCLK/WS             : %0d   (harap %0d, cek %0d frame, error %0d)",
+               mclk_per_ws_last, MCLK_PER_WS_EXP, mclk_n_ws_chk, mclk_err_ws);
+      if (mclk_per_ws_last > 0)
+         $display("[MCLK] Fs (dari MCLK)      : %0.1f Hz", 1.0e9/((mclk_period/1ns)*mclk_per_ws_last));
+      $display("[MCLK] fase SCK vs MCLK    : cek %0d transisi, error %0d", mclk_n_phase_chk, mclk_err_phase);
+      if (mclk_n_ws_chk == 0)
+         $display("[MCLK] PERINGATAN: belum ada frame WS lengkap yang dicek");
+      if (mclk_err_sck + mclk_err_ws + mclk_err_phase > 0) begin
+         $display("[MCLK] HASIL: GAGAL");
+         exit_status = `EXIT_FAIL;
+      end else if (mclk_n_ws_chk > 0)
+         $display("[MCLK] HASIL: LULUS");
+   endfunction
+
     // jtag calls from dpi
     SimJTAG #(
         .TICK_DELAY (1)
@@ -810,6 +1001,8 @@ module tb_pulp;
             else
                exit_status = `EXIT_FAIL;
             $display("[TB] %t - Received status core: 0x%h", $realtime, jtag_data[0][30:0]);
+
+            i2s_mclk_report();
 
             $stop;
 

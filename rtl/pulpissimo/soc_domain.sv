@@ -97,6 +97,7 @@ module soc_domain #(
     input  logic                             i2s_slave_sck_i,
     output logic                             i2s_slave_sck_o,
     output logic                             i2s_slave_sck_oe,
+    output logic                             i2s_mclk_o,
 
     output logic [N_SPI-1:0]                 spi_clk_o,
     output logic [N_SPI-1:0][3:0]            spi_csn_o,
@@ -347,6 +348,7 @@ module soc_domain #(
         .i2s_slave_ws_oe             (i2s_slave_ws_oe),
         .i2s_slave_sck_o             (i2s_slave_sck_o),
         .i2s_slave_sck_oe            (i2s_slave_sck_oe),
+        .i2s_mclk_o                  (i2s_mclk_o),
         .spi_clk_o                   (spi_clk_o[N_SPI-1:0]),
         .spi_csn_o                   (spi_csn_o/*[N_SPI-1:0][3:0]*/),
         .spi_oen_o                   (spi_oen_o/*[N_SPI-1:0][3:0]*/),

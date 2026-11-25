@@ -263,6 +263,7 @@ module pulpissimo #(
   logic [1:0]                  s_i2s_mode1_out;
   logic                        s_i2s_slave_sck_oe;
   logic                        s_i2s_slave_ws_oe;
+  logic                        s_i2s_mclk;        // MCLK I2S -> pad_i2s1_sdi
   logic                        s_spi_master0_csn0;
   logic                        s_spi_master0_csn1;
   logic                        s_spi_master0_sck;
@@ -571,6 +572,7 @@ module pulpissimo #(
         .i2s_slave_sck_o            ( s_i2s_sck_in                ),
         .i2s_slave_sck_i            ( s_i2s_sck0_out              ),
         .i2s_slave_sck_oe           ( s_i2s_slave_sck_oe          ),
+        .i2s_mclk_i                 ( s_i2s_mclk                  ),
 
         .spi_clk_i                  ( s_spi_clk                   ),
         .spi_csn_i                  ( s_spi_csn                   ),
@@ -788,6 +790,7 @@ module pulpissimo #(
         .i2s_slave_sck_i              ( s_i2s_sck_in                     ),
         .i2s_slave_sck_o              ( s_i2s_sck0_out                   ),
         .i2s_slave_sck_oe             ( s_i2s_slave_sck_oe               ),
+        .i2s_mclk_o                   ( s_i2s_mclk                       ),
 
         .spi_clk_o                    ( s_spi_clk                        ),
         .spi_csn_o                    ( s_spi_csn                        ),
