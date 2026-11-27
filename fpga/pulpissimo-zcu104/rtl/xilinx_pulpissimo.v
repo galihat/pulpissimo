@@ -56,10 +56,10 @@ module xilinx_pulpissimo
    inout wire  pad_pmod1_1, //Mapped to sdio_data1
    inout wire  pad_pmod1_2, //Mapped to sdio_data2
    inout wire  pad_pmod1_3, //Mapped to sdio_data3
-   inout wire  pad_pmod1_4, //Mapped to i2s0_sck
-   inout wire  pad_pmod1_5, //Mapped to i2s0_ws
-   inout wire  pad_pmod1_6, //Mapped to i2s0_sdi
-   inout wire  pad_pmod1_7, //Mapped to i2s1_sdi
+   inout wire  pad_pmod1_4, //Mapped to i2s1_sdi = I2S MCLK  (Pmod I2S2 pin 7  A/D MCLK)
+   inout wire  pad_pmod1_5, //Mapped to i2s0_ws             (Pmod I2S2 pin 8  A/D LRCK)
+   inout wire  pad_pmod1_6, //Mapped to i2s0_sck            (Pmod I2S2 pin 9  A/D SCLK)
+   inout wire  pad_pmod1_7, //Mapped to i2s0_sdi            (Pmod I2S2 pin 10 A/D SDOUT)
 
    inout wire  pad_hdmi_scl, //Mapped to sdio_clk
    inout wire  pad_hdmi_sda, //Mapped to sdio_cmd
@@ -126,10 +126,10 @@ module xilinx_pulpissimo
        .pad_sdio_data3(pad_pmod1_3),
        .pad_i2c0_sda(pad_i2c0_sda),
        .pad_i2c0_scl(pad_i2c0_scl),
-       .pad_i2s0_sck(pad_pmod1_4),
-       .pad_i2s0_ws(pad_pmod1_5),
-       .pad_i2s0_sdi(pad_pmod1_6),
-       .pad_i2s1_sdi(pad_pmod1_7),
+       .pad_i2s0_sck(pad_pmod1_6),   // Pmod I2S2 pin 9  SCLK
+       .pad_i2s0_ws(pad_pmod1_5),    // Pmod I2S2 pin 8  LRCK
+       .pad_i2s0_sdi(pad_pmod1_7),   // Pmod I2S2 pin 10 SDOUT
+       .pad_i2s1_sdi(pad_pmod1_4),   // MCLK (repurposed SD1), Pmod I2S2 pin 7
        .pad_reset_n(~pad_reset),
        .pad_jtag_tck(pad_jtag_tck),
        .pad_jtag_tdi(pad_jtag_tdi),

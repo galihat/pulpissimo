@@ -13,8 +13,9 @@ if [info exists ::env(PER_CLK_PERIOD_NS)] {
 }
 
 
-set FC_CLK_FREQ_MHZ [expr 1000 / $FC_CLK_PERIOD_NS]
-set PER_CLK_FREQ_MHZ [expr 1000 / $PER_CLK_PERIOD_NS]
+# clk_wiz hanya menerima maks. 3 desimal -> bulatkan (mis. 1000/44.2886 -> 22.579)
+set FC_CLK_FREQ_MHZ [format %.3f [expr 1000.0 / $FC_CLK_PERIOD_NS]]
+set PER_CLK_FREQ_MHZ [format %.3f [expr 1000.0 / $PER_CLK_PERIOD_NS]]
 
 set ipName xilinx_clk_mngr
 
