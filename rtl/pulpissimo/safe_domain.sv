@@ -63,6 +63,9 @@ module safe_domain #(
         input  logic             i2s_slave_sck_i      ,
         input  logic             i2s_slave_sck_oe     ,
         input  logic             i2s_mclk_i           ,
+        input  logic             i2s_master_sd0_i     ,
+        input  logic             i2s_master_sck_i     ,
+        input  logic             i2s_master_ws_i      ,
 
         // SPI MASTER
         input  logic [N_SPI-1:0]      spi_clk_i,
@@ -253,6 +256,9 @@ module safe_domain #(
         .i2s_slave_sck_i       ( i2s_slave_sck_i       ),
         .i2s_slave_sck_oe      ( i2s_slave_sck_oe      ),
         .i2s_mclk_i            ( i2s_mclk_i            ),
+        .i2s_master_sd0_i      ( i2s_master_sd0_i      ),
+        .i2s_master_sck_i      ( i2s_master_sck_i      ),
+        .i2s_master_ws_i       ( i2s_master_ws_i       ),
 
         .spi_clk_i             ( spi_clk_i             ),
         .spi_csn_i             ( spi_csn_i             ),

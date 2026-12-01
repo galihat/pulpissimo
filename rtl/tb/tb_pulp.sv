@@ -160,6 +160,11 @@ module tb_pulp;
    wire                  w_i2s0_sdi;
    // I2S 1
    wire                  w_i2s1_sdi;
+   // I2S TX -> DAC (Pmod I2S2 baris atas), lewat pad_sdio_data0..3 (Langkah 2)
+   //   w_sdio_data0 = MCLK DAC, w_dac_ws = LRCK, w_dac_sck = SCLK, w_dac_sd = SDIN
+   wire                  w_dac_ws;
+   wire                  w_dac_sck;
+   wire                  w_dac_sd;
 
    wire                  w_i2s_sck;
    wire                  w_i2s_ws;
@@ -580,6 +585,7 @@ module tb_pulp;
    int        sck_cnt_in_ws     = 0;
 
    longint    ws_mclk_at_rise   = -1;
+   realtime   ws_t_rise         = 0;     // waktu WS naik terakhir (deteksi clock berhenti)
    int        ws_frames         = 0;
    int        mclk_per_ws_last  = -1;
    int        sck_per_ws_last   = -1;
@@ -638,6 +644,15 @@ module tb_pulp;
    // (b) MCLK per periode WS (frame L+R)
    always @(posedge w_i2s0_ws) begin
       if (USE_I2S_MCLK_CHECK) begin
+         // Frame > 2x normal = clock I2S sempat berhenti (i2s_stop lalu start lagi).
+         // i2s_ws_gen tidak me-reset counter/WS saat berhenti, jadi frame ini dan
+         // frame pertama sesudahnya terpotong/terpanjang -> tidak dinilai, hitung ulang.
+         if (ws_t_rise > 0 && mclk_period > 0 && MCLK_PER_WS_EXP != 0 &&
+             ($realtime - ws_t_rise) > 2.0*mclk_period*MCLK_PER_WS_EXP) begin
+            ws_frames       = 0;
+            ws_mclk_at_rise = -1;
+         end
+         ws_t_rise = $realtime;
          if (ws_mclk_at_rise >= 0 && sck_sync) begin
             automatic int n = int'(mclk_cnt - ws_mclk_at_rise);
             ws_frames++;
@@ -705,6 +720,224 @@ module tb_pulp;
          $display("[MCLK] HASIL: LULUS");
    endfunction
 
+   // ------------------------------------------------------------------
+   // Model DAC + checker TX (Langkah 2)
+   // Meniru DAC (CS4344 di Pmod I2S2) seperti di UJI_MCLK_I2S: SCK/WS/MCLK
+   // dari PULP (pad_sdio_data2/1/0), data diambil dari pad_sdio_data3.
+   // Format I2S standar (sama dengan model ADC di atas):
+   //   MSB masuk 1 SCK setelah WS berubah, data di-sample di edge naik SCK,
+   //   slot 32 bit, WS=0 kiri, WS=1 kanan.
+   // Program loopback mengirim lewat TX isi buffer hasil RX, jadi yang
+   // diharapkan sampai di DAC adalah data model ADC:
+   //   kiri  = {24'h000123, 8'h00} = 32'h00012300
+   //   kanan = {24'h000ABC, 8'h00} = 32'h000ABC00
+   //
+   // Penilaian pakai "jendela data" (3 fase):
+   //   IDLE awal  : nol = normal (TX belum mulai)
+   //   DATA       : mulai di word bukan-nol pertama (harus di slot L), tepat
+   //                DAC_EXP_WORDS slot berturut-turut, tiap slot harus benar:
+   //                cocok / tertukar (data kanal sebelah) / salah / bolong (nol = underrun)
+   //   IDLE akhir : nol = normal (TX diam), bukan-nol = "data ekstra" (data basi) -> error
+   // MCLK/SCK dan MCLK/WS DAC dinilai hanya selama jendela data, supaya frame
+   // terpotong saat clock nyala/mati tidak dihitung.
+   // LULUS: cocok = DAC_EXP_WORDS, semua error 0, edge MCLK DAC = MCLK ADC.
+   // ------------------------------------------------------------------
+   localparam bit          USE_I2S_DAC_MODEL    = 1;
+   localparam logic [31:0] DAC_EXP_L            = 32'h00012300;
+   localparam logic [31:0] DAC_EXP_R            = 32'h000ABC00;
+   localparam int          DAC_EXP_WORDS        = 16;  // = NB_ELEM di alfi/example/i2s_loopback/test.c
+   localparam int          DAC_MCLK_PER_SCK_EXP = 8;   // 2*(clk_div+1), clk_div=3
+   localparam int          DAC_PRINT_WORDS      = 20;  // word bukan-nol pertama yang dicetak
+   localparam int          DAC_MAX_ERR_PRINT    = 10;
+
+   wire w_dac_mclk = w_sdio_data0;
+
+   // pengambilan bit
+   logic [31:0] dac_sr        = '0;
+   int          dac_bits      = 0;
+   logic        dac_ws_prev   = 1'b0;
+   int          dac_frames    = 0;      // jumlah transisi WS yang terlihat
+   realtime     dac_t_sck     = 0;
+   realtime     dac_sck_per   = 0;
+
+   // jendela data
+   int          dac_phase     = 0;      // 0 = idle awal, 1 = data, 2 = idle akhir
+   int          dac_win_cnt   = 0;
+   int          dac_n_words   = 0, dac_n_printed = 0;
+   int          dac_idle_pre  = 0, dac_idle_post = 0;
+   int          dac_n_match   = 0, dac_n_swap    = 0, dac_n_err = 0;
+   int          dac_n_gap     = 0, dac_n_extra   = 0, dac_err_start = 0;
+
+   // MCLK
+   longint      dac_mclk_cnt     = 0;
+   longint      dac_mclk_at_sck  = -1;
+   longint      dac_mclk_at_ws   = -1;
+   bit          dac_ws_prev_win  = 0;   // WS naik sebelumnya terjadi di dalam jendela data
+   int          dac_mclk_per_sck = -1, dac_mclk_per_ws = -1;
+   int          dac_n_sck_chk    = 0,  dac_err_sck     = 0;
+   int          dac_n_ws_chk     = 0,  dac_err_ws      = 0;
+
+   function automatic void dac_judge(logic [31:0] w, logic ch);
+      automatic logic [31:0] exp   = (ch == 1'b0) ? DAC_EXP_L : DAC_EXP_R;
+      automatic logic [31:0] other = (ch == 1'b0) ? DAC_EXP_R : DAC_EXP_L;
+      if (w == exp)
+         dac_n_match++;
+      else if (w == 32'h0) begin
+         dac_n_gap++;
+         if (dac_n_gap <= DAC_MAX_ERR_PRINT)
+            $error("[DAC] %t - slot %s kosong (nol) di tengah data = underrun", $realtime, ch ? "R" : "L");
+      end else if (w == other) begin
+         dac_n_swap++;
+         if (dac_n_swap <= DAC_MAX_ERR_PRINT)
+            $error("[DAC] %t - word 0x%08h masuk di kanal yang tertukar (slot %s)", $realtime, w, ch ? "R" : "L");
+      end else begin
+         dac_n_err++;
+         if (dac_n_err <= DAC_MAX_ERR_PRINT)
+            $error("[DAC] %t - word salah 0x%08h di slot %s, harap 0x%08h", $realtime, w, ch ? "R" : "L", exp);
+      end
+   endfunction
+
+   always @(posedge w_dac_mclk) begin
+      if (USE_I2S_DAC_MODEL) dac_mclk_cnt++;
+   end
+
+   always @(posedge w_dac_sck) begin
+      if (USE_I2S_DAC_MODEL) begin
+         automatic realtime t   = $realtime;
+         automatic bit      gap = 0;
+         // SCK sempat berhenti -> buang bit setengah jalan
+         if (dac_t_sck > 0 && dac_sck_per > 0 && (t - dac_t_sck) > 4*dac_sck_per)
+            gap = 1;
+         else if (dac_t_sck > 0)
+            dac_sck_per = t - dac_t_sck;
+         dac_t_sck = t;
+         if (gap) dac_bits = 0;
+
+         // MCLK/SCK, hanya di dalam jendela data
+         if (!gap && dac_phase == 1 && dac_mclk_at_sck >= 0) begin
+            automatic int n = int'(dac_mclk_cnt - dac_mclk_at_sck);
+            dac_n_sck_chk++;
+            dac_mclk_per_sck = n;
+            if (n != DAC_MCLK_PER_SCK_EXP) begin
+               dac_err_sck++;
+               if (dac_err_sck <= DAC_MAX_ERR_PRINT)
+                  $error("[DAC] %t - MCLK/SCK = %0d, harap %0d", t, n, DAC_MCLK_PER_SCK_EXP);
+            end
+         end
+         dac_mclk_at_sck = dac_mclk_cnt;
+
+         // ambil bit
+         dac_sr = {dac_sr[30:0], w_dac_sd};
+         dac_bits++;
+         if (w_dac_ws !== dac_ws_prev) begin
+            // WS baru berubah: bit yang barusan masuk = LSB word sebelumnya
+            dac_frames++;
+            if (dac_bits == 32 && dac_frames > 1) begin
+               automatic logic ch = dac_ws_prev;   // 0 = L, 1 = R
+               dac_n_words++;
+               if (dac_sr != 32'h0 && dac_n_printed < DAC_PRINT_WORDS) begin
+                  dac_n_printed++;
+                  $display("[DAC] %t - word %s = 0x%08h", t, ch ? "R" : "L", dac_sr);
+               end
+               case (dac_phase)
+                  0: begin
+                     if (dac_sr == 32'h0)
+                        dac_idle_pre++;
+                     else begin
+                        dac_phase = 1;
+                        $display("[DAC] %t - jendela data mulai di slot %s", t, ch ? "R" : "L");
+                        if (ch != 1'b0) begin
+                           dac_err_start++;
+                           $error("[DAC] %t - word data pertama jatuh di slot R, harusnya slot L", t);
+                        end
+                        dac_judge(dac_sr, ch);
+                        dac_win_cnt = 1;
+                     end
+                  end
+                  1: begin
+                     dac_judge(dac_sr, ch);
+                     dac_win_cnt++;
+                  end
+                  default: begin
+                     if (dac_sr == 32'h0)
+                        dac_idle_post++;
+                     else begin
+                        dac_n_extra++;
+                        if (dac_n_extra <= DAC_MAX_ERR_PRINT)
+                           $error("[DAC] %t - data ekstra 0x%08h di slot %s setelah %0d word data (data basi?)",
+                                  t, dac_sr, ch ? "R" : "L", DAC_EXP_WORDS);
+                     end
+                  end
+               endcase
+               if (dac_phase == 1 && dac_win_cnt >= DAC_EXP_WORDS) begin
+                  dac_phase = 2;
+                  $display("[DAC] %t - jendela data selesai (%0d slot)", t, dac_win_cnt);
+               end
+            end
+            dac_bits    = 0;
+            dac_ws_prev = w_dac_ws;
+         end
+      end
+   end
+
+   // MCLK/WS, hanya frame yang awal dan akhirnya di dalam jendela data
+   // (WS berubah di edge turun SCK, fase jendela berubah di edge naik SCK -> tidak race)
+   always @(posedge w_dac_ws) begin
+      if (USE_I2S_DAC_MODEL) begin
+         automatic bit in_win = (dac_phase == 1);
+         if (in_win && dac_ws_prev_win && dac_mclk_at_ws >= 0) begin
+            automatic int n = int'(dac_mclk_cnt - dac_mclk_at_ws);
+            dac_n_ws_chk++;
+            dac_mclk_per_ws = n;
+            if (MCLK_PER_WS_EXP != 0 && n != MCLK_PER_WS_EXP) begin
+               dac_err_ws++;
+               if (dac_err_ws <= DAC_MAX_ERR_PRINT)
+                  $error("[DAC] %t - MCLK/WS = %0d, harap %0d", $realtime, n, MCLK_PER_WS_EXP);
+            end
+         end
+         dac_mclk_at_ws  = dac_mclk_cnt;
+         dac_ws_prev_win = in_win;
+      end
+   end
+
+   function automatic void i2s_dac_report();
+      automatic int n_fail = 0;
+      if (!USE_I2S_DAC_MODEL) return;
+      $display("[DAC] ================ Ringkasan model DAC (TX) ================");
+      $display("[DAC] slot diterima        : %0d (idle nol: %0d di awal, %0d di akhir)",
+               dac_n_words, dac_idle_pre, dac_idle_post);
+      if (dac_phase == 0)
+         $display("[DAC] jendela data         : TIDAK ADA data sama sekali (TX tidak jalan?)");
+      else
+         $display("[DAC] jendela data         : %0d / %0d slot%s, mulai di slot %s",
+                  dac_win_cnt, DAC_EXP_WORDS, (dac_phase == 1) ? " (BELUM LENGKAP, clock keburu mati)" : "",
+                  dac_err_start ? "R (SALAH)" : "L (ok)");
+      $display("[DAC] cocok                : %0d / %0d", dac_n_match, DAC_EXP_WORDS);
+      $display("[DAC] tertukar kanal       : %0d", dac_n_swap);
+      $display("[DAC] salah                : %0d", dac_n_err);
+      $display("[DAC] bolong (underrun)    : %0d", dac_n_gap);
+      $display("[DAC] data ekstra (basi)   : %0d", dac_n_extra);
+      $display("[DAC] MCLK/SCK             : %0d   (harap %0d, cek %0d, error %0d)",
+               dac_mclk_per_sck, DAC_MCLK_PER_SCK_EXP, dac_n_sck_chk, dac_err_sck);
+      $display("[DAC] MCLK/WS              : %0d   (harap %0d, cek %0d frame, error %0d)",
+               dac_mclk_per_ws, MCLK_PER_WS_EXP, dac_n_ws_chk, dac_err_ws);
+      // MCLK DAC (sdio_data0) dan MCLK ADC (i2s1_sdi) satu sumber -> jumlah edge harus sama
+      $display("[DAC] edge MCLK DAC / ADC  : %0d / %0d", dac_mclk_cnt, mclk_cnt);
+
+      n_fail = dac_n_swap + dac_n_err + dac_n_gap + dac_n_extra + dac_err_start + dac_err_sck + dac_err_ws;
+      if (dac_n_match != DAC_EXP_WORDS)               n_fail++;
+      if (dac_n_sck_chk == 0 || dac_n_ws_chk == 0)     n_fail++;
+      if (USE_I2S_MCLK_CHECK && (dac_mclk_cnt > mclk_cnt + 1 || mclk_cnt > dac_mclk_cnt + 1)) begin
+         $display("[DAC] ERROR: jumlah edge MCLK DAC != MCLK ADC");
+         n_fail++;
+      end
+      if (n_fail > 0) begin
+         $display("[DAC] HASIL: GAGAL");
+         exit_status = `EXIT_FAIL;
+      end else
+         $display("[DAC] HASIL: LULUS");
+   endfunction
+
     // jtag calls from dpi
     SimJTAG #(
         .TICK_DELAY (1)
@@ -756,9 +989,9 @@ module tb_pulp;
       .pad_sdio_clk       (                    ),
       .pad_sdio_cmd       (                    ),
       .pad_sdio_data0     ( w_sdio_data0       ),
-      .pad_sdio_data1     (                    ),
-      .pad_sdio_data2     (                    ),
-      .pad_sdio_data3     (                    ),
+      .pad_sdio_data1     ( w_dac_ws           ),
+      .pad_sdio_data2     ( w_dac_sck          ),
+      .pad_sdio_data3     ( w_dac_sd           ),
 
       .pad_i2c0_sda       ( w_i2c0_sda         ),
       .pad_i2c0_scl       ( w_i2c0_scl         ),
@@ -1003,6 +1236,7 @@ module tb_pulp;
             $display("[TB] %t - Received status core: 0x%h", $realtime, jtag_data[0][30:0]);
 
             i2s_mclk_report();
+            i2s_dac_report();
 
             $stop;
 
