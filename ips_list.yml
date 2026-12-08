@@ -19,9 +19,9 @@
 #
 
 pulp_soc:
-  commit: v2.0.0
+  commit: i2s-mclk
   server: https://github.com
-  group:  pulp-platform
+  group:  galihat
 
 tbtools:
   commit: v0.1
