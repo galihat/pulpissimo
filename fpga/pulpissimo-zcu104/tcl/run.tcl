@@ -72,10 +72,42 @@ set_property top xilinx_pulpissimo [current_fileset]; #
 update_compile_order -fileset sources_1
 
 # Add constraints
+#add_files -fileset constrs_1 -norecurse $CONSTRS/$BOARD.xdc
+
+# Elaborate design
+#synth_design -rtl -name rtl_1 -sfcu;# sfcu -> run synthesis in single file compilation unit mode
+
+# Add constraints
 add_files -fileset constrs_1 -norecurse $CONSTRS/$BOARD.xdc
+
+# =====================================================================
+# SOLUTION FIXED FOR VIVADO 2021.1
+# =====================================================================
+set ip_files [get_files *.xci]
+
+if {[llength $ip_files] > 0} {
+    generate_target all $ip_files
+    
+    foreach ip $ip_files {
+        catch {create_ip_run $ip}
+    }
+    
+    set ip_runs [get_runs -filter {NAME =~ "*_synth_1" && NAME != "synth_1"}]
+    
+    if {[llength $ip_runs] > 0} {
+        puts "INFO: Out-Of-Context IP synthesis: $ip_runs"
+        launch_runs $ip_runs -jobs $CPUS
+        
+        foreach run $ip_runs {
+            wait_on_run $run
+        }
+    }
+}
+# =====================================================================
 
 # Elaborate design
 synth_design -rtl -name rtl_1 -sfcu;# sfcu -> run synthesis in single file compilation unit mode
+
 
 # Launch synthesis
 set_property STEPS.SYNTH_DESIGN.ARGS.FLATTEN_HIERARCHY none [get_runs synth_1]
